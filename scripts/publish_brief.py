@@ -51,7 +51,7 @@ PAGE = """<!doctype html>
 
 
 def inline(s: str) -> str:
-    s = html.escape(s, quote=False)
+    s = html.escape(s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     s = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', s)
     return s
