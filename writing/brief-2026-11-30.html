@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本週導讀：Coding agent 到底改了多少不必要的程式碼、審查時要不要看 agent 的軌跡，以及 Bacchelli 與 Bird 的 Modern Code Review | Reynolds Liu</title>
+<meta name="description" content="2026-11-30 論文導讀：本週導讀：Coding agent 到底改了多少不必要的程式碼、審查時要不要看 agent 的軌跡，以及 Bacchelli 與 Bird 的 Modern Code Review">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%230d1117'/><text x='18' y='68' font-family='monospace' font-size='52' fill='%233fd68f'>&gt;_</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<nav class="top">
+  <a class="home" href="../index.html">reynoldsliu</a>
+  <a href="../index.html#projects">projects</a>
+  <a href="../index.html#writing">writing</a>
+  <a href="../index.html#contact">contact</a>
+</nav>
+<article>
+<h1>本週導讀：Coding agent 到底改了多少不必要的程式碼、審查時要不要看 agent 的軌跡，以及 Bacchelli 與 Bird 的 Modern Code Review</h1>
+<p class="sub">2026-11-30 · 每週論文導讀（自動發佈）</p>
+<p>本週主題是軟體工程（slot 1），兩篇都在問同一件事：AI coding agent 交出來的 patch，人該怎麼判斷與審查。第一篇用「逐塊還原再跑測試」量測 agent patch 裡有多少程式碼其實不需要；第二篇測試審查 agent 除了 diff 之外再看 coding agent 的工作軌跡，能不能抓到更多問題。經典選 2013 年 Microsoft 的 code review 實證研究：它發現大家以為 review 是為了抓 bug，實際上主要的產出卻是理解與知識傳遞，這正好是第二篇想補上的那一塊。</p>
+<h2>1. How Much Do Coding Agents Over-Edit, and Why? An Empirical Study of Unneeded Edits in Repository-Level Agent Patches</h2>
+<p><strong>Aakash Goel, Benjamin Steenhoek, Yu Hu</strong> · arXiv:2611.34875（cs.SE / cs.AI），2026 年 11 月 · <a href="https://arxiv.org/abs/2611.34875">arXiv 連結</a></p>
+<p><strong>問題。</strong> 常有人觀察到 agent 產生的 patch 比人類開發者的 patch 大，於是說 agent「改太多」（over-editing）。但 patch 大小只是表象，回答不了三個問題：多出來的修改到底是不是必要的？它們是哪一類修改（程式碼、測試、文件）？它們是在 agent 工作的哪個步驟寫進去的？</p>
+<p><strong>方法。</strong> 作者提出 Delta Residue Attribution（DRA）。先把 patch 切成「單元」：同一個檔案裡連續的一段修改行就是一個單元（中間只隔一行沒改的會合併），新增或刪除整個檔案算一個單元，每個單元再分類為程式碼、測試、文件、設定或純格式。接著一次還原一個單元，重跑任務的測試：如果還原後測試不再通過，這個單元就是「必要的」。patch 的 necessity（NP）就是必要單元所占的比例。這個想法和 delta debugging 的「1-minimal」一樣：NP = 1 代表拿掉任何一個單元都會失敗，但不保證拿掉好幾個一起也會失敗，所以不是全域最小。DRA 還會重播 agent 的軌跡，把每個單元追溯到寫出它的那個步驟。開發者自己的 patch 也用同一套方法評分，方便比較。</p>
+<p><strong>證據。</strong> 資料是 7,660 條已成功解題的 GitHub Copilot CLI 軌跡，來自 18 個前沿模型，題目為 SWE-bench Verified（6,728 條）與 DeepSWE（932 條）。結果和「agent 改太多」的直覺不完全一樣：</p>
+<ul class="plain">
+<li>在 SWE-bench Verified 上，多出來的修改大多是加測試（61%）和文件（13%）；在 DeepSWE 上則以程式碼為主（58%）。</li>
+<li>程式碼的平均 necessity：SWE-bench Verified 上 agent 0.887、開發者 0.864，18 個模型中有 11 個留下的不必要程式碼比開發者少；DeepSWE 上 0.797 對 0.785。</li>
+<li>但 agent patch 平均仍有約 11% 的程式碼單元是不必要的，而其中 89% 會改變程式行為，不是無害的格式修改。</li>
+<li>除錯步驟幾乎沒有留下不必要的程式碼。</li>
+<li>模型之間差異很大。在 DeepSWE 上，necessity 與解題率呈負相關（Spearman −0.59，p = 0.01）。</li>
+<li>只用 agent 看得到的測試去修剪 patch，可以移除大部分不必要程式碼，但也會誤刪一些必要的（recall 67%、precision 46%），修剪後仍有 89% 的 patch 能通過任務。叫 agent 自己審查 diff 則更準但移除得更少（recall 36%、precision 66%）。</li>
+</ul>
+<p>作者建議：評測 coding agent 時，除了解題率也要報告 code necessity。</p>
+<p><strong>限制。</strong> 「必要」的定義完全取決於測試這個 oracle：測試沒覆蓋到的行為，還原了也不會失敗，所以作者自己說「不必要」的比例是真正多餘修改的上界。研究只看成功解題的軌跡，主要結果只用一個 harness（Copilot CLI），SWE-bench Verified 只有 Python 且可能有資料汙染。作者另外用 LLM 寫的行為探測來強化 oracle，但這部分只用另一個 LLM 檢查，沒有人工審核。</p>
+<p><strong>為什麼值得讀。</strong> 它示範了一個很實用的量測技巧：用「拿掉這塊會不會壞」來定義必要性。你在 review 同學或 agent 的 PR 時，也可以用同樣的問題逼自己：這一段為什麼一定要存在？同時它也提醒你，測試覆蓋不足時，這個問題的答案會被高估。</p>
+<p><strong>入門資源：</strong> delta debugging 與 1-minimal 的概念，推薦 Andreas Zeller《The Debugging Book》的 <a href="https://www.debuggingbook.org/html/DeltaDebugger.html">Reducing Failure-Inducing Inputs</a> 一章，有可執行的 Python 範例。</p>
+<p><strong>自我檢核</strong></p>
+<ul class="plain">
+<li>DRA 如何判斷 patch 中某一塊修改是「必要的」？</li>
+<li>為什麼作者說「不必要修改」的比例只是上界？</li>
+<li>「agent 的 code necessity 平均比開發者高」能不能推論出「agent 不會 over-edit」？為什麼？</li>
+</ul>
+<p><strong>參考答案</strong></p>
+<ul class="plain">
+<li>一次還原一個單元，重跑任務測試；如果還原後測試失敗，這個單元就是必要的。</li>
+<li>因為判斷依據是測試：測試沒覆蓋的行為，即使那段修改其實有用，還原後也不會讓測試失敗，於是被誤算成不必要。</li>
+<li>不能。平均值高不代表沒有多餘修改：agent patch 平均仍有約 11% 程式碼單元不必要，其中多數會改變行為；而且不同模型差異很大，DeepSWE 上多出的修改以程式碼為主。</li>
+</ul>
+<h2>2. Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review</h2>
+<p><strong>Zijian Luo, Pengfei Gao, Dayi Lin 等 10 人</strong> · arXiv:2611.31316（cs.SE），2026 年 11 月 · <a href="https://arxiv.org/abs/2611.31316">arXiv 連結</a></p>
+<p><strong>問題。</strong> Code review 通常從最後的 diff 開始看，但 diff 不會告訴你程式碼是怎麼寫出來的：作者考慮過哪些做法、哪些嘗試失敗了、跑過哪些驗證。Coding agent 的軌跡（trajectory）剛好把這些中間過程全部記錄下來。問題是：讓另一個負責審查的 agent 讀這些軌跡，能不能找到更多問題？</p>
+<p><strong>方法。</strong> 研究需要「標準答案」來計分。作者讓 GPT-5.6 Sol 比較任務描述、agent 的 patch 和保留起來的參考實作，產生「如果是人類審查者會留下的評論」作為參考評論。這個方法先在 100 個真實 PR（49 個 repo、126 則人類評論）上驗證，平均找回約 81% 的人類評論。主要實驗用 3 組 coding agent 設定（GPT-5.5 與 GPT-5.6 Sol 搭 Codex CLI、Gemini 3.8 Flash 搭 Copilot CLI）各解 113 題 DeepSWE，共 339 份實作與 882 則參考評論；審查端用 Codex CLI 與 Copilot CLI 的 /review 模式，共 6 種組合。評分指標是 recall：審查 agent 的評論能命中多少參考評論，由 LLM judge 判斷兩則評論是否在講同一個需要修改的問題。</p>
+<p>比較的條件有：只看 diff、看完整軌跡，以及四種整理過的軌跡呈現方式。<strong>Messages</strong> 只保留使用者與 agent 的文字訊息，去掉工具呼叫和輸出；<strong>Self-selected signals</strong> 給完整軌跡，讓審查者自己挑證據；<strong>Evidence-linked map</strong> 先由協調者整理出引用軌跡事件的事實與疑點清單，再讓審查者做最多十次聚焦查證；<strong>Code-first adversarial</strong> 則先看程式碼，再回頭用軌跡挑戰自己的判斷。</p>
+<p><strong>證據。</strong> 直接把完整軌跡丟給審查者，平均 recall 只從 23.03% 升到 25.87%，而且 6 種組合中只有 4 種有改善。四種整理過的呈現方式都贏過只看 diff，高出 4.05 到 7.32 個百分點；其中 evidence-linked map 最高（約 30.35%），只保留文字訊息的 Messages 也有約 29.03%，而且在全部 6 種組合中用的 token 更少。結論不是「資訊越多越好」，而是「軌跡有用，但要整理過」。</p>
+<p><strong>限制。</strong> 參考評論是 LLM 合成的，可能有錯、重複或不完整；參考實作也只代表一種合理設計。論文只報 recall 不報 precision，因為沒命中參考的評論不一定是錯的，但這也代表我們不知道審查者產生了多少噪音。命中與否由 LLM judge 判斷，而模型和 runtime 只測了少數幾種。整體絕對 recall 仍在三成左右，離「可靠的自動審查」還很遠。</p>
+<p><strong>為什麼值得讀。</strong> 這篇把一個工作上常見的直覺講清楚了：審查別人的 PR 時，PR 描述、討論紀錄、失敗的 CI 紀錄都是上下文，但全部丟進來反而會淹沒重點。你寫 PR 描述時，替審查者整理「我做了什麼、為什麼、怎麼驗證」，作用就類似論文裡的 evidence-linked map。</p>
+<p><strong>入門資源：</strong> 想先搞懂業界的 code review 怎麼運作，推薦《Software Engineering at Google》免費線上版的 <a href="https://abseil.io/resources/swe-book/html/ch09.html">Code Review 章節</a>。</p>
+<p><strong>自我檢核</strong></p>
+<ul class="plain">
+<li>為什麼「直接給完整軌跡」的效果不如「整理過的軌跡」？論文的數據怎麼支持這點？</li>
+<li>這個研究的「標準答案」是怎麼來的？它最大的風險是什麼？</li>
+<li>為什麼作者不報 precision？這對解讀結果有什麼影響？</li>
+</ul>
+<p><strong>參考答案</strong></p>
+<ul class="plain">
+<li>完整軌跡只把 recall 從 23.03% 提高到 25.87%，6 種組合中只有 4 種改善；四種整理過的呈現方式全部勝過只看 diff，高出 4.05 到 7.32 個百分點，而且 Messages 用的 token 更少。顯示關鍵在於資訊整理，而不是給得多。</li>
+<li>由 LLM 比對 agent patch 與參考實作，合成參考評論；作者先在真實 PR 上驗證約能找回 81% 的人類評論。風險是合成評論可能有錯或不完整，而參考實作只是其中一種設計。</li>
+<li>沒命中參考評論的審查意見不一定是錯的，所以無法可靠計算 precision。代價是我們不知道各種方式產生多少噪音評論，只能看到它們找回多少。</li>
+</ul>
+<h2>經典：Expectations, Outcomes, and Challenges of Modern Code Review</h2>
+<p><strong>Alberto Bacchelli, Christian Bird</strong> · ICSE 2013（IEEE） · <a href="https://www.microsoft.com/en-us/research/publication/expectations-outcomes-and-challenges-of-modern-code-review/">Microsoft Research 頁面</a> · <a href="https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/ICSE202013-codereview.pdf">PDF</a></p>
+<p><strong>背景。</strong> 「Modern code review」指的是今天常見的輕量、工具輔助、非同步的審查方式：你送出 PR 或 changeset，同事在工具上留評論，而不是 1970 年代那種開會逐行檢查的正式 inspection。到 2013 年，這種做法在業界已經很普遍，但大家對它「到底帶來什麼」多半只有直覺。</p>
+<p><strong>研究方法。</strong> 作者在 Microsoft 的多個團隊中觀察、訪談並調查開發者與主管，並且人工分類了數百則真實的 review 評論。重點是把兩件事分開看：大家「期待」review 帶來什麼，以及 review 「實際」產出了什麼。</p>
+<p><strong>主要發現。</strong> 第一，抓 bug 仍然是大家做 review 的主要動機。第二，實際的評論裡和缺陷有關的比預期少得多；review 更常帶來的是知識傳遞、讓團隊知道彼此在改什麼，以及提出替代的寫法。第三，也是最常被引用的一點：作者認為 code review 的核心是<strong>理解</strong>，也就是審查者要先搞懂這段程式碼與這次修改在做什麼，才能給出有用的意見；而當時的工具大多沒有支援這種理解需求。</p>
+<p><strong>為什麼現在還要讀。</strong> 十多年後，審查的對象有一部分變成 agent 寫的 patch，但這篇的核心問題沒變，反而更尖銳。本週第二篇其實就是在處理它提出的挑戰：審查者缺的是「這次修改是怎麼來的」的上下文，而軌跡正是這種上下文。第一篇則回應了它的另一個面向：如果 review 本來就不太擅長靠人眼抓 bug，那用測試與還原實驗這種自動化方式檢查 patch 的必要性，就是補足人力審查的盲點。</p>
+<p><strong>什麼已經不同了。</strong> 這篇的資料來自單一公司、2013 年前後的工具與流程，結論能否推廣到開源社群或今天有 AI 輔助的團隊，需要後續研究驗證；後來也確實有不少研究在其他組織重複這類分析。另外，本文沒有列出訪談與問卷的具體人數，想引用細節的話請直接讀 PDF 的研究方法一節。</p>
+<p><strong>入門資源：</strong> 想系統學 code review、測試、規格與軟體設計的基礎，推薦 MIT OpenCourseWare 的 <a href="https://ocw.mit.edu/courses/6-005-software-construction-spring-2016/">6.005 Software Construction（Spring 2016）</a>；其後續課程 6.031 的 <a href="https://web.mit.edu/6.031/www/">2022 年封存網站</a> 也有 Testing 和 Code Review 的講義可讀。</p>
+<p><strong>自我檢核</strong></p>
+<ul class="plain">
+<li>這篇研究中，「期待」與「實際產出」之間最大的落差是什麼？</li>
+<li>為什麼作者把「理解」視為 code review 的核心挑戰？</li>
+<li>這篇的發現怎麼和本週第二篇的軌跡實驗連結？</li>
+</ul>
+<p><strong>參考答案</strong></p>
+<ul class="plain">
+<li>大家期待 review 主要用來抓 bug，但實際評論和缺陷相關的比預期少，更多產出是知識傳遞、團隊意識與替代方案。</li>
+<li>審查者必須先理解程式碼與這次修改的目的，才能給出有用的意見；而當時的工具大多沒有支援這種理解需求。</li>
+<li>第二篇提供 coding agent 的軌跡，正是補上「這次修改怎麼來的」的上下文；結果顯示整理過的軌跡能提升審查 agent 找到的問題數量，呼應了「理解是關鍵」的觀點。</li>
+</ul>
+<h2>如果只做一件事</h2>
+<p>挑你最近送出的一個 PR，用第一篇的方法自己做一次小實驗：把每一段修改逐一還原，跑一次測試，看有幾段還原後測試照樣通過。如果有，先問「這段為什麼需要」，再問「是不是缺了測試」。這兩個問題的答案，往往比 PR 本身更能說明你的程式碼品質。</p>
+<h2>本次執行備註</h2>
+<ul class="plain">
+<li>第一篇的 HTML 全文末段約兩萬字元未完整讀取，限制與威脅部分部分依據摘要整理；文中數字皆來自摘要或已讀段落。</li>
+<li>第二篇第 3.3.2 節之後（各呈現方式的具體 recall）依據模型摘要整理，30.35% 與 29.03% 兩個數字建議讀者回原文確認。</li>
+<li>經典的 PDF 未直接讀取，內容依據 Microsoft Research 頁面上的摘要；訪談與問卷人數因無法確認而未寫入。</li>
+<li>發佈網站只支援基本 Markdown，因此自我檢核答案改用一般清單，而非 Obsidian 摺疊 callout。</li>
+</ul>
+<p><a class="back" href="../index.html">← cd ~</a></p>
+</article>
+</div>
+</body>
+</html>
