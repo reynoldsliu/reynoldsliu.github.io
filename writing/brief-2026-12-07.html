@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本週導讀：搬到分散式 SQL 後交易為什麼一直重試、讓 GPU 記憶體真正變成 KV 容量，以及 1995 年的〈A Critique of ANSI SQL Isolation Levels〉 | Reynolds Liu</title>
+<meta name="description" content="2026-12-07 論文導讀：本週導讀：搬到分散式 SQL 後交易為什麼一直重試、讓 GPU 記憶體真正變成 KV 容量，以及 1995 年的〈A Critique of ANSI SQL Isolation Levels〉">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%230d1117'/><text x='18' y='68' font-family='monospace' font-size='52' fill='%233fd68f'>&gt;_</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<nav class="top">
+  <a class="home" href="../index.html">reynoldsliu</a>
+  <a href="../index.html#projects">projects</a>
+  <a href="../index.html#writing">writing</a>
+  <a href="../index.html#contact">contact</a>
+</nav>
+<article>
+<h1>本週導讀：搬到分散式 SQL 後交易為什麼一直重試、讓 GPU 記憶體真正變成 KV 容量，以及 1995 年的〈A Critique of ANSI SQL Isolation Levels〉</h1>
+<p class="sub">2026-12-07 · 每週論文導讀（自動發佈）</p>
+<p>本週主題是分散式系統與雲端基礎設施（slot 2）。第一篇量測一件很多人遷移時才撞到的事：舊系統在 read committed 下跑得好好的程式，搬到預設 serializable 的分散式 SQL 之後，會在高競爭下大量 abort。第二篇是 LLM serving 的記憶體分層設計：與其把 GPU 記憶體當作主機記憶體的快取，不如讓每份 KV 只存在一個地方，把 GPU 記憶體也算進總容量。經典選 1995 年 Berenson、Bernstein、Gray 等人的隔離等級論文，第一篇看到的「lost update」與「serializable 才會 abort」，正是它整理出來的詞彙。</p>
+<h2>1. Isolation-Aware Migration from Legacy Relational Databases to Distributed SQL: Measuring and Containing Transaction Retry Risk in AI-Assisted Modernization</h2>
+<p><strong>Sharath Chandra Kampili（單一作者）</strong> · arXiv:2612.04651（cs.DB / cs.DC / cs.SE），2026 年 12 月；已被 GICITE 2026 接受 · <a href="https://arxiv.org/abs/2612.04651">arXiv 連結</a></p>
+<p><strong>問題。</strong> 用 LLM 把舊資料庫的 SQL 翻成新資料庫的語法，現在已經不難；難的是語法對了，行為卻變了。很多舊系統跑在 read committed（RC）加上鎖的模式下，而 CockroachDB 這類分散式 SQL 預設是 serializable，用樂觀式並行控制：衝突時不等鎖，直接讓交易失敗（SQLSTATE 40001），要求應用程式重試。舊程式從來沒寫過重試邏輯，於是搬過去後就會冒出原本不存在的錯誤。</p>
+<p><strong>方法。</strong> 作者在一台四核筆電上用 Docker 比較三種設定：CockroachDB serializable（C1，單節點）、PostgreSQL read committed（C2）、PostgreSQL serializable（C3）。微基準是最典型的危險寫法：先 SELECT 餘額，在客戶端算出新值，再 UPDATE 回去，不加任何鎖。用「客戶端數」和「被搶的列數 k」控制競爭程度，k = 1 代表所有人搶同一列。接著提出一個「有上限的重試外殼」（bounded retry envelope）：只對 40001 和 40P01（deadlock）重試，指數退避（1 ms 起、上限 200 ms），最多重試固定次數，而且要求交易是冪等的，必要時加 idempotency key。另外做了一個靜態掃描器，用 sqlglot 解析 SQL 序列，標出「先讀後寫」「MAX+1 取號」「COUNT 後條件插入」等依賴隔離等級的模式，再把整套流程包成八個架構模式（掃描器、LLM 翻譯閘門、重試外殼、影子流量比對、切換 SLO 等）。</p>
+<p><strong>證據。</strong></p>
+<ul class="plain">
+<li>k = 1、32 個客戶端時，交易嘗試的 abort 率：CockroachDB 85.6%、PostgreSQL serializable 79.2%、read committed 0%。從 4 個客戶端起，兩種 serializable 與 RC 的差距就統計顯著。</li>
+<li>RC 的 0% 不是好消息：它沒有 abort，是因為它允許 lost update（兩人同時讀到舊餘額，後寫的蓋掉先寫的）。</li>
+<li>讓客戶端不共用列（k = 100），abort 基本消失。問題的來源是競爭，不是資料庫本身。</li>
+<li>重試外殼把幾乎所有 abort 變成 commit（5 次執行共吸收 20,828 次衝突，每筆成功交易平均重試 5.9 次），代價是吞吐量只有 RC 的約 1/5.5，p95 延遲約 4.2 秒對 0.59 秒。</li>
+<li>混合工作負載下，未修改的程式有 11–28% 的交易在應用層失敗；只把掃描器標出的交易包上外殼，失敗減少 99.3%，吞吐量只有在 32 個客戶端時顯著下降（207 → 116 tps）。</li>
+</ul>
+<p><strong>限制。</strong> 這篇的限制很多，作者自己也寫得很清楚：單節點、單台筆電、每格只跑 20 秒，CockroachDB 的網路與複製延遲完全沒被量到；k = 1 是極端競爭，abort 率只能當上界參考。RC 的 lost update 是從程式邏輯推論，沒有實際稽核最終餘額。掃描器只在作者自己寫的 21 筆交易上測過（全對，但 95% 信賴區間下界只有 0.74），而且漏掉「先讀聚合值再更新」這種 write skew 模式。LLM 翻譯閘門只有設計，沒有實作。所以這篇的價值在於把問題講清楚並量化，而不是給出可直接上線的工具。</p>
+<p><strong>為什麼值得讀。</strong> 你在作業或專題裡寫「讀餘額、加減、寫回」時，幾乎一定沒想過隔離等級。這篇用很少的實驗就說明了三件事：serializable 不是免費的、RC 的「沒錯誤」可能是悄悄算錯、重試一定要配冪等。這也是面試常考的題目。</p>
+<p><strong>入門資源：</strong> 交易、隔離等級與並行控制，推薦 CMU <a href="https://15445.courses.cs.cmu.edu/">15-445/645 Intro to Database Systems</a> 的 Concurrency Control 系列講次，影片與講義都公開。</p>
+<p><strong>自我檢核</strong></p>
+<ul class="plain">
+<li>在 k = 1、32 個客戶端時，read committed 的 abort 率是 0%。為什麼這不代表它比較安全？</li>
+<li>重試外殼為什麼要求交易必須是冪等的？</li>
+<li>作者用什麼實驗證明 abort 的主因是「搶同一列」而不是資料庫引擎本身？</li>
+</ul>
+<p><strong>參考答案</strong></p>
+<ul class="plain">
+<li>RC 不會因衝突而 abort，但允許 lost update：兩個交易讀到同一個舊值，後寫入的會蓋掉前一個的結果，錯誤是悄悄發生的。</li>
+<li>重試會把整筆交易重新執行一次；如果交易有不可重複的副作用（例如重複扣款、重複發號），重試就會造成重複效果，所以需要冪等或 idempotency key。</li>
+<li>改變被搶的列數 k：k = 100 時客戶端幾乎不共用列，abort 基本消失；k = 10 時只在高客戶端數才出現 abort。</li>
+</ul>
+<h2>2. XPool: A Zero-Redundancy, Near-Zero-Overhead Multi-Tier KV Pool for Sparse-Attention LLM Serving</h2>
+<p><strong>Donghua Jiang, Yuqing Yang, Yangjia Hu 等 6 人（Tencent、HKUST）</strong> · arXiv:2612.05921（cs.DC），2026 年 12 月 · <a href="https://arxiv.org/abs/2612.05921">arXiv 連結</a></p>
+<p><strong>背景。</strong> LLM 推論時，每個 token 的 key/value 向量（KV cache）都要保留，長上下文下 GPU 記憶體（HBM）很快就滿，能同時服務的請求數（batch size）因此被卡住。稀疏注意力（例如 DeepSeek Sparse Attention）每一步只讀其中 top-k 個 KV（論文例子是 2,048 個），但完整歷史仍然要存著，所以自然的想法是把 KV 搬一部分到主機記憶體（DRAM）。</p>
+<p><strong>問題。</strong> 現有的 offloader（例如 SGLang HiSparse、ECHO）是「GPU 當快取」：DRAM 存全部 KV，GPU 只存熱門的副本。這樣淘汰很便宜（主機上本來就有一份），但 GPU 記憶體沒有增加任何「不同的」容量。設 C 是 DRAM 可用預算、G 是 GPU 扣掉權重後的可用預算，快取式設計的總容量只有 C。作者的 8 卡機器上 G/C 約 95%，也就是將近一半的記憶體被拿來存重複的資料。</p>
+<p><strong>方法。</strong> XPool 改成「GPU 當容量」：每份 KV 在穩定狀態下只存在一個層級，總容量變成 C + G。代價是每次 GPU 沒命中、從主機召回一份 KV，都必須先把一份 GPU 上的 KV 寫回主機騰出位置。讓這件事不拖慢推論，靠的是三個設計：</p>
+<ul class="plain">
+<li><strong>稀疏選擇的索引留在 GPU。</strong> 決定要讀哪些 token 的 indexer 狀態常駐 HBM，只有被選中又不在 GPU 上的 KV 才需要召回；作者量到穩定狀態的 GPU 命中率超過 98%，也就是每步約 2% 需要交換。</li>
+<li><strong>Token-Level KV Manager。</strong> 命中偵測、挑選淘汰對象、交換、更新映射表，全部放在 decode 的 CUDA Graph 裡執行，不需要每層和 CPU 同步。淘汰用「依存取時代分桶」取代完整排序，只從最舊的冷桶挑，且不會淘汰這一步正在用的 KV。交換工作盡量和 MoE 專家的計算重疊。</li>
+<li><strong>PCIe Manager。</strong> 在 prefill 與 decode 分離（PD disaggregation）的部署裡，prefill 節點透過 RDMA 把 prompt 的 KV 送到 decode 節點，冷的部分再經 PCIe 寫到主機。這會和交換搶 PCIe 頻寬，所以 PCIe Manager 在緊急寫回前先暫停新的寫入工作（已在途的照跑，RDMA 繼續收），並把寫入切成 1 MiB 的小塊，讓暫停能很快生效。</li>
+</ul>
+<p><strong>證據。</strong> 在一台 8 GPU 伺服器上，用 HY4 與 DeepSeek-V3.2 兩個模型、InfiniteBench Code.Debug（80k–120k tokens）與 NarrativeQA 兩種長上下文負載：</p>
+<ul class="plain">
+<li>相對同一引擎的純 GPU 部署，最大 decode batch 提高 2.40–3.44 倍，吞吐量提高 42.0–62.6%。</li>
+<li>相對 SGLang + HiSparse，並行度最高 1.46 倍，吞吐量 1.18–2.51 倍。</li>
+<li>PCIe Manager 單獨開關，decode 吞吐量約差 14%。</li>
+<li>不做圖內設計、把交換放到旁路 stream 時，120k 上下文下交換占了每步 28% 的時間，可見「近零開銷」靠的是工程細節，而不是天生如此。</li>
+</ul>
+<p><strong>限制。</strong> 主要結果只有單一節點與兩個模型；論文報的是 batch size、吞吐量與每步時間拆解，沒有報 TTFT、TPOT 等使用者感受到的延遲，也沒有量模型輸出品質（只看命中率）。只有純 GPU 基準是同一引擎，和 SGLang、ECHO 的比較跨了不同引擎，差距裡混有引擎本身的差異。硬體是 PCIe 架構，換到 NVLink 或 CPU-GPU 一體的超節點，取捨可能不同，作者也把這列為未來工作。</p>
+<p><strong>為什麼值得讀。</strong> 「快取 vs. 容量」是作業系統課教過的老問題：inclusive cache 好管理但浪費空間，exclusive 省空間但每次換入都要換出。XPool 把這個取捨搬到 GPU/DRAM 之間，而且說明了何時值得：當 G 和 C 差不多大時，重複存放的浪費就大到不能忽略。</p>
+<p><strong>入門資源：</strong> KV cache、稀疏注意力與 LLM 推論系統，推薦 MIT <a href="https://hanlab.mit.edu/courses/2024-fall-65940">6.5940 TinyML and Efficient Deep Learning Computing</a>，講義與錄影公開，有 LLM 推論與 KV cache 的專門講次。</p>
+<p><strong>自我檢核</strong></p>
+<ul class="plain">
+<li>「GPU 當快取」和「GPU 當容量」兩種設計的總 KV 容量各是多少？什麼條件下 XPool 的好處最大？</li>
+<li>XPool 每次從主機召回一份 KV，為什麼一定伴隨一次寫回？</li>
+<li>為什麼這篇的吞吐量數字還不足以判斷使用者體驗變好了？</li>
+</ul>
+<p><strong>參考答案</strong></p>
+<ul class="plain">
+<li>快取式總容量是 C（GPU 只存副本），容量式是 C + G。G 相對 C 越大，好處越大；作者機器上 G/C 約 95%。</li>
+<li>因為每份 KV 只存一份，穩定狀態下 GPU 位置是滿的，要放進召回的 KV 就得先把一份受害者寫回主機騰出位置。</li>
+<li>論文只報 batch size、吞吐量和每步時間，沒有報 TTFT、TPOT 等單一請求的延遲，也沒有量輸出品質；吞吐量提高可能伴隨個別請求變慢。</li>
+</ul>
+<h2>經典：A Critique of ANSI SQL Isolation Levels</h2>
+<p><strong>Hal Berenson, Phil Bernstein, Jim Gray, Jim Melton, Elizabeth O&#x27;Neil, Patrick O&#x27;Neil</strong> · ACM SIGMOD 1995（Microsoft Research 技術報告 MSR-TR-95-51） · <a href="https://arxiv.org/abs/cs/0701157">arXiv 版本</a></p>
+<p><strong>背景。</strong> SQL 標準（ANSI SQL-92）用「禁止哪些現象」來定義四個隔離等級：READ UNCOMMITTED、READ COMMITTED、REPEATABLE READ、SERIALIZABLE，禁止的現象是 dirty read、non-repeatable read 和 phantom。這套定義直到今天仍是教科書和面試題的起點。</p>
+<p><strong>論文做了什麼。</strong> 作者指出這套用英文寫的現象定義有歧義：同一句話可以讀成嚴格版或寬鬆版，而寬鬆版的解讀會讓「沒出現這三種現象」不等於「可序列化」。他們補上標準漏掉的現象，其中兩個和本週第一篇直接相關：<strong>dirty write</strong>（兩個未提交的交易寫同一份資料），以及 <strong>lost update</strong>（第一篇裡 read committed 的情況：讀舊值、算新值、寫回時蓋掉別人的更新）。他們也把當時商用系統實際使用、卻不在標準裡的隔離方式正式定義出來，最重要的是 <strong>Snapshot Isolation</strong>：每個交易讀自己開始時的快照，寫入衝突時「先提交者贏」。論文說明 Snapshot Isolation 擋得住 lost update，卻仍不是可序列化的，因為它允許 <strong>write skew</strong>：兩個交易各自讀到一致的快照，寫的是不同列，結果合起來違反了只有同時看兩列才能檢查的約束。</p>
+<p><strong>為什麼現在還要讀。</strong> 你今天用的資料庫幾乎都活在這篇的詞彙裡。PostgreSQL 的 REPEATABLE READ 實際上是 snapshot isolation，它的 SERIALIZABLE 則是在快照上另外偵測危險相依關係並讓交易 abort；第一篇量到的 PostgreSQL serializable 的 abort，就是這種機制的代價。第一篇掃描器承認漏掉的「先讀聚合值再更新」，也正是 write skew 的典型樣子。讀過這篇，你會知道「隔離等級名稱一樣」不代表「保證一樣」，換資料庫時一定要查清楚對方的定義。</p>
+<p><strong>什麼已經不同了。</strong> 本文指出 Snapshot Isolation 不可序列化，但沒有給出在快照上達成可序列化的實用方法；後來 Cahill 等人的 Serializable Snapshot Isolation（2008）補上了這一塊，PostgreSQL 的 SERIALIZABLE 就是以此為基礎。另外，本文的分析是單機交易模型，分散式資料庫還牽涉到時鐘與複製，那是另一條研究線。</p>
+<p><strong>入門資源：</strong> 同樣推薦 CMU <a href="https://15445.courses.cs.cmu.edu/">15-445/645</a> 的 Concurrency Control、Two-Phase Locking 與 Multi-Version Concurrency Control 講次，聽完再讀這篇會輕鬆很多。</p>
+<p><strong>自我檢核</strong></p>
+<ul class="plain">
+<li>什麼是 write skew？為什麼 snapshot isolation 擋不住它？</li>
+<li>第一篇的 read committed 設定出現的是本文定義的哪一種現象？</li>
+<li>為什麼「兩個資料庫的隔離等級都叫 REPEATABLE READ」不代表行為相同？</li>
+</ul>
+<p><strong>參考答案</strong></p>
+<ul class="plain">
+<li>兩個交易各自從快照讀到一致的資料，但寫的是不同列，合起來違反了跨列的約束。Snapshot isolation 只檢查寫同一份資料的衝突，寫不同列不會被擋下。</li>
+<li>Lost update：兩個交易讀到同一個舊值、在客戶端算新值後寫回，後寫的蓋掉前一個的更新。</li>
+<li>本文指出 ANSI 的現象定義有歧義，實作者可以用不同的解讀實作同名的等級；例如 PostgreSQL 的 REPEATABLE READ 實際是 snapshot isolation，允許 write skew。</li>
+</ul>
+<h2>如果只做一件事</h2>
+<p>打開一個 PostgreSQL，開兩個終端機，各自用 BEGIN ISOLATION LEVEL REPEATABLE READ 開交易，手動重現一次 write skew：例如「至少一位醫生值班」的經典例子，兩人各自確認對方還在、然後各自請假。再改成 SERIALIZABLE 重做一次，看第二個提交的交易怎麼被 abort。十分鐘的實驗，比讀三章教科書更能記住隔離等級。</p>
+<h2>本次執行備註</h2>
+<ul class="plain">
+<li>第一篇已讀完全文，數字取自正文與表格。</li>
+<li>第二篇 HTML 全文只有前約四成是逐字讀取，第 3–5 節的機制細節與部分數字（如 28% 交換占比、14% PCIe Manager 收益之外的微基準）依據模型摘要整理；摘要中的主要數字與 arXiv 摘要一致。</li>
+<li>經典只確認了 arXiv 頁面上的標題、作者與出處（SIGMOD 1995）；內容為該論文廣為人知的主要論點，未逐字重讀全文，因此未寫入任何具體段落或數字。</li>
+<li>發佈網站只支援基本 Markdown，因此自我檢核答案用一般清單，而非 Obsidian 摺疊 callout；也因第一行必須是標題而省略 YAML frontmatter。</li>
+</ul>
+<p><a class="back" href="../index.html">← cd ~</a></p>
+</article>
+</div>
+</body>
+</html>
